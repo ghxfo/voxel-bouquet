@@ -79,6 +79,16 @@ TAG_MAX_CHARS = 40              # longest message
 TAG_LINE_CHARS = 16             # longer messages wrap onto up to 3 lines
 TAG_MAX_LINES = 3
 
+# saving pictures and videos (P / V)
+EXPORT_DIR_NAME = "exports"     # created next to this script
+PICTURE_SIZE = (2160, 2700)     # 4:5 portrait PNG
+VIDEO_SIZE = (1080, 1350)       # 4:5 portrait MP4
+VIDEO_FPS = 60
+VIDEO_SPINS = 1
+VIDEO_SPEED_DEG = 22.0           # degrees per second (same as the app's default speed)
+EXPORT_YAW_DEG = 0.0            # the tag is built facing front (+z): 0 = straight at us
+EXPORT_LIFT = 0.10              # move the bouquet up (NDC) to leave room for the caption
+
 UI_HIDE_AFTER = 3.0             # control bar fades out after this many idle seconds
 
 RANDOM_SEED = 7
@@ -1490,7 +1500,7 @@ class Renderer:
                     prog[k].value = v
 
     def render(self, target, size, yaw, pitch_deg, zoom, focus, dist_mul, part_models,
-               shadows=True, view=None, shift_x=0.0):
+               shadows=True, view=None, shift_x=0.0, shift_y=0.0):
         """part_models: {part name: extra 4x4 matrix (model space) or None = hidden}
         view: centre / cam_dist / width / height / radius (smoothed by the app)
         shift_x: horizontal screen offset in NDC (to make room for a side panel)"""
@@ -1516,6 +1526,7 @@ class Renderer:
         w, h = size
         shift = np.eye(4)
         shift[0, 3] = shift_x
+        shift[1, 3] = shift_y
         vp = shift @ perspective(CAMERA_FOV_DEG, w / h, max(1.0, dist - 140), dist + 180) @ \
             look_at(eye, tgt)
         # light (fixed in the studio, object rotates under it)
@@ -1723,6 +1734,10 @@ BAR_ICONS = {
                ".##......", "#........", "........."],
     "zoom": [".####....", "#....#...", "#....#...", "#....#...", "#....#...", ".####....",
              ".....##..", "......##.", ".......##"],
+    "camera": [".........", "..###....", "#########", "###...###", "##..#..##", "##.###.##",
+               "###...###", "#########", "........."],
+    "film": ["#########", "#.#.#.#.#", "#########", "#.......#", "#.......#", "#.......#",
+             "#########", "#.#.#.#.#", "#########"],
     "full": ["###...###", "#.......#", "#.......#", ".........", ".........", ".........",
              "#.......#", "#.......#", "###...###"],
 }
@@ -1872,6 +1887,9 @@ class UI:
             ("write", "pencil", "Write", "Write your message   ·   Enter"),
             ("closeup", "zoom", "Close-up", "Look at the tag   ·   C"),
             ("sep", None, None, None),
+            ("picture", "camera", "Picture", "Save a picture   ·   P"),
+            ("video", "film", "Video", "Save a 3-spin video   ·   V"),
+            ("sep", None, None, None),
             ("full", "full", None, "Fullscreen   ·   F"),
             ("help", "?", None, "All controls   ·   H"),
         ]
@@ -1970,7 +1988,8 @@ class UI:
                 ("Double-click", "Reset the view"), ("", None), ("Bouquet", None),
                 ("D", "Design: flowers, wrapping"),
                 ("Tab", "Show / hide the tag"), ("Enter", "Write your message"),
-                ("C", "Close-up of the tag")]
+                ("C", "Close-up of the tag"), ("P", "Save a picture"),
+                ("V", "Save a 3-spin video")]
         right = [("Rotation", None), ("Space", "Pause / play"), ("← →", "Slower / faster"),
                  ("R", "Reverse direction"), ("", None), ("Window", None),
                  ("F", "Fullscreen"), ("M", "Maximise"), ("[  ]", "Smaller / bigger"),
@@ -2755,6 +2774,134 @@ def main():
                     design["intensity"] = v
                     design_changed_t = time.perf_counter()
 
+    # ---------------------------------------------------------- save picture / video
+    import os
+    from datetime import datetime
+    export_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), EXPORT_DIR_NAME)
+
+    def export_path(ext):
+        os.makedirs(export_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        return os.path.join(export_dir, f"Voxel Bouquet {stamp}.{ext}")
+
+    def offscreen(size):
+        """Multisampled render target + a plain one to resolve into."""
+        samples = next((n for n in (8, 4, 2) if n <= ctx.max_samples), 0)
+        col = ctx.renderbuffer(size, 4, samples=samples)
+        dep = ctx.depth_renderbuffer(size, samples=samples)
+        ms = ctx.framebuffer(color_attachments=[col], depth_attachment=dep)
+        rcol = ctx.renderbuffer(size, 4)
+        out = ctx.framebuffer(color_attachments=[rcol])
+        return ms, out, [ms, out, col, dep, rcol]
+
+    def export_caption(width):
+        """The message in pixel lettering, as an RGBA array (or None)."""
+        text = tag.get("text") or ""
+        if not text.strip() or text == TAG_DEFAULT_TEXT:
+            return None
+        lines = wrap_text(text)
+        longest = max(len(ln) for ln in lines)
+        cell = max(2, min(int(width * 0.0105), int(width * 0.84 / max(1, longest * 6))))
+        imgs = [ui.pixel_text(ln, cell, (252, 238, 242)) for ln in lines]
+        gap = cell * 3
+        w = max(im.get_width() for im in imgs)
+        h = sum(im.get_height() for im in imgs) + gap * (len(imgs) - 1)
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        y = 0
+        for im in imgs:
+            surf.blit(im, ((w - im.get_width()) // 2, y))
+            y += im.get_height() + gap
+        return np.frombuffer(to_bytes(surf, "RGBA"), np.uint8).reshape(h, w, 4)
+
+    def export_frame(fbs, size, yaw_, cap):
+        ms, out, _ = fbs
+        models = {"bouquet": np.eye(4), "tag": np.eye(4)}
+        rend.render(ms, size, yaw_, 0.0, 0.96 if cap is not None else 1.0, np.zeros(3),
+                    1.0, models, shadows=True,
+                    shift_y=EXPORT_LIFT if cap is not None else 0.0)
+        ctx.copy_framebuffer(out, ms)
+        w, h = size
+        img = np.frombuffer(out.read(components=3, alignment=1), np.uint8)
+        img = np.ascontiguousarray(img.reshape(h, w, 3)[::-1])
+        if cap is not None:
+            ch, cw = cap.shape[:2]
+            x0, y0 = (w - cw) // 2, h - ch - int(h * 0.075)
+            reg = img[y0:y0 + ch, x0:x0 + cw].astype(np.float32)
+            a = cap[..., 3:4].astype(np.float32) / 255.0
+            img[y0:y0 + ch, x0:x0 + cw] = (reg * (1 - a) + cap[..., :3] * a + 0.5).astype(np.uint8)
+        ctx.screen.use()
+        return img
+
+    def export_targets(size):
+        try:
+            return offscreen(size), size
+        except Exception:                       # GPU too small: halve the size
+            size = (size[0] // 2, size[1] // 2)
+            return offscreen(size), size
+
+    def save_picture():
+        loading("Saving your picture…", 0.4)
+        fbs = None
+        try:
+            fbs, size = export_targets(PICTURE_SIZE)
+            img = export_frame(fbs, size, math.radians(EXPORT_YAW_DEG), export_caption(size[0]))
+            path = export_path("png")
+            pygame.image.save(pygame.image.frombuffer(img.tobytes(), size, "RGB"), path)
+            show_toast(f"Picture saved: {EXPORT_DIR_NAME}/{os.path.basename(path)}", 3.5)
+        except Exception as ex:
+            show_toast(f"Could not save the picture ({type(ex).__name__})", 3.5)
+        finally:
+            for obj in (fbs[2] if fbs else []):
+                obj.release()
+
+    def save_video():
+        try:
+            import imageio_ffmpeg
+        except ImportError:
+            show_toast("Videos need imageio-ffmpeg: pip install imageio-ffmpeg", 4.0)
+            return
+        n = int(round(VIDEO_SPINS * 360.0 / VIDEO_SPEED_DEG * VIDEO_FPS))
+        fbs, writer, path, cancelled = None, None, None, False
+        try:
+            fbs, size = export_targets(VIDEO_SIZE)
+            cap = export_caption(size[0])
+            path = export_path("mp4")
+            writer = imageio_ffmpeg.write_frames(
+                path, size, fps=VIDEO_FPS, codec="libx264", pix_fmt_in="rgb24",
+                pix_fmt_out="yuv420p", quality=None, macro_block_size=2,
+                output_params=["-crf", "18", "-preset", "medium", "-movflags", "+faststart"],
+                ffmpeg_log_level="error")
+            writer.send(None)
+            yaw0 = math.radians(EXPORT_YAW_DEG)
+            for i in range(n):
+                if i % 6 == 0:
+                    loading(f"Saving your video…  {100 * i // n}%   ·   Esc to cancel", i / n)
+                    for ev in pygame.event.get():
+                        if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and
+                                                      ev.key == pygame.K_ESCAPE):
+                            cancelled = True
+                    if cancelled:
+                        break
+                yaw_i = yaw0 + 2 * math.pi * VIDEO_SPINS * i / n
+                writer.send(export_frame(fbs, size, yaw_i, cap))
+            writer.close()
+            writer = None
+            if cancelled:
+                os.remove(path)
+                show_toast("Video cancelled")
+            else:
+                show_toast(f"Video saved: {EXPORT_DIR_NAME}/{os.path.basename(path)}", 3.5)
+        except Exception as ex:
+            show_toast(f"Could not save the video ({type(ex).__name__})", 3.5)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            for obj in (fbs[2] if fbs else []):
+                obj.release()
+
     def action(ident):
         nonlocal direction, closeup, help_open, zoom, pitch, yaw
         if ident == "pause":
@@ -2781,6 +2928,10 @@ def main():
             help_open = not help_open
         elif ident == "design":
             toggle_panel()
+        elif ident == "picture":
+            save_picture()
+        elif ident == "video":
+            save_video()
 
     clock = pygame.time.Clock()
     t_prev = time.perf_counter()
@@ -2859,6 +3010,10 @@ def main():
                     action("reverse")
                 elif k in (pygame.K_c, pygame.K_t):
                     action("closeup")
+                elif k == pygame.K_p:
+                    action("picture")
+                elif k == pygame.K_v:
+                    action("video")
                 elif k in (pygame.K_f, pygame.K_F11):
                     toggle_fullscreen()
                 elif k in (pygame.K_m, pygame.K_F10):

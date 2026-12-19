@@ -120,6 +120,8 @@ python voxel_bouquet.py --maximized                  # or --fullscreen
 | Write your message | **Write** | `Enter` |
 | Show / hide the tag | **Tag** switch | `Tab` |
 | Close-up of the tag | **Close-up** | `C` |
+| Save a picture | **Picture** | `P` |
+| Save a 3-spin video | **Video** | `V` |
 | Turn the bouquet | drag | |
 | Zoom | scroll | |
 | Reset the view | double-click | `0` |
@@ -134,6 +136,13 @@ python voxel_bouquet.py --maximized                  # or --fullscreen
 | Quit | close the window | `Q` |
 
 **Messages** can use letters, numbers, spaces and `- . , ! ? ' & +`. Type `*` to draw a heart ❤. Messages can be up to 40 characters long.
+
+### Saving pictures and videos
+
+- **Picture** (`P`) saves a 2160×2700 PNG with the tag facing straight at the camera and your message written underneath in pixel letters.
+- **Video** (`V`) saves a 1080×1350, 60 fps MP4 of the bouquet making one full turn at 22°/s (about 16 seconds). It starts and ends with the tag facing you, so it loops seamlessly. Press `Esc` while it is saving to cancel.
+
+Both are saved in the `exports` folder next to `voxel_bouquet.py`, and the interface is never included. Sizes and spin count are set at the top of the script (`PICTURE_SIZE`, `VIDEO_SIZE`, `VIDEO_SPINS`, `VIDEO_SPEED_DEG`).
 
 ---
 
